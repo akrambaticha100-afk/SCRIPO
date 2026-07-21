@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+output/*.xlsx
+output/*.csv
+output/checkpoint.json
+logs/*.log
+.env
+.pytest_cache/
+
+logs/*.html
+output/*.json
+output/*.csv
+output/*.xlsx
+!output/.gitkeep
+!logs/.gitkeep

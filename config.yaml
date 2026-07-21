@@ -1,0 +1,74 @@
+# config.yaml
+# Editable runtime configuration for the Morocco Company Scraper.
+# Any key omitted here falls back to the default defined in config.py
+
+cities:
+  - Rabat
+  - Salé
+  - Technopolis
+  - Casablanca
+  - Mohammedia
+  - Kénitra
+
+# Casablanca/Rabat are the primary search targets - together they get a
+# query-template count proportional to these weights (~60:40 ratio of
+# query volume between them). Any city above NOT listed here (Salé,
+# Technopolis, Mohammedia, Kénitra) gets light coverage instead - just
+# light_coverage_industries industries with 1 query template - so they
+# still surface some results without diluting the 60/40 split.
+city_weights:
+  Casablanca: 0.6
+  Rabat: 0.4
+light_coverage_industries: 2
+
+industries:
+  - Software Development
+  - IT Services
+  - Cybersecurity
+  - Cloud Computing
+  - Telecommunications
+  - AI
+  - Data
+  - Engineering
+  - Digital Transformation
+
+search_engines:
+  - serpapi
+  - duckduckgo
+  - bing
+
+max_results_per_query: 25
+search_delay_seconds: 1.5
+# serpapi_key is intentionally NOT set here - it's loaded from the
+# SERPAPI_KEY environment variable (see .env) so it never ends up
+# committed to version control.
+serpapi_monthly_query_budget: 250
+
+max_crawl_depth: 2
+max_pages_per_site: 12
+request_timeout: 15
+max_retries: 3
+retry_backoff: 2.0
+concurrent_requests: 8
+rate_limit_per_host_seconds: 1.0
+respect_robots_txt: true
+user_agent: "MoroccoCompanyScraperBot/1.0 (+internship-research; contact: student@example.com)"
+
+excel_filename: "companies.xlsx"
+csv_filename: "companies.csv"
+log_level: "INFO"
+
+# Master list (output/master_list.json) accumulates companies across ALL
+# runs, not just the current one - see STATUS.md "master list across
+# runs" upgrade. stale_after_days controls when a previously-found
+# company becomes eligible for --recheck-stale.
+stale_after_days: 30
+dead_after_failures: 2
+
+# JS-rendered career pages: if a careers/internship page's static HTML
+# fetch finds zero job listings, re-fetch it once through headless
+# Chromium (Playwright) before concluding it genuinely has none. Requires
+# `playwright install chromium` to have been run once; harmlessly
+# no-ops (logs one warning, crawl proceeds as before) if not installed.
+js_render_fallback: true
+playwright_timeout_ms: 12000
