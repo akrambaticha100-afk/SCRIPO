@@ -21,19 +21,22 @@ NOTE ON RELIABILITY:
   repeated automated traffic (IP-based soft throttling), and falls back
   to the lighter Lite endpoint.
 - SerpAPI (https://serpapi.com), when configured via serpapi_key, is the
-  most reliable engine since it performs the actual Bing fetch on their
-  end and returns clean JSON - no scraping/bot-wall issues on our side.
-  It is tried first, then Bing and DuckDuckGo scraping are still
-  attempted as free fallbacks/supplements.
+  primary source: Google Maps local results (real businesses with a
+  verified website/phone/rating) plus Google organic results localized
+  to Morocco (gl=ma). Responses are cached on disk (serp_cache_days) so
+  re-runs don't burn the 250/month free quota. Bing/DuckDuckGo scraping
+  only runs as a fallback when SerpAPI returns nothing.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, List, Set
+from typing import AsyncIterator, List, Optional, Set
 from urllib.parse import quote_plus, parse_qs, urlparse
 
 import aiohttp
@@ -138,11 +141,30 @@ LISTICLE_TITLE_MARKERS = (
 )
 
 
+# Map centre points for SerpAPI's google_maps engine (`ll` = @lat,lng,zoom).
+# Cities missing here still work: the query text carries the city name.
+CITY_COORDS = {
+    "Casablanca": (33.5731, -7.5898),
+    "Rabat": (34.0209, -6.8416),
+    "Salé": (34.0331, -6.7985),
+    "Technopolis": (33.9850, -6.7300),
+    "Mohammedia": (33.6866, -7.3830),
+    "Kénitra": (34.2610, -6.5802),
+    "Tanger": (35.7595, -5.8340),
+    "Marrakech": (31.6295, -7.9811),
+    "Fès": (34.0181, -5.0078),
+    "Agadir": (30.4278, -9.5981),
+}
+
+MAPS_QUERY_TEMPLATE = "{industry} company {city}"
+
+
 @dataclass
 class SearchQuery:
     text: str
     city: str = ""
     industry: str = ""
+    kind: str = "web"  # "web" (organic SERP) or "maps" (Google Maps local results)
 
 
 @dataclass
@@ -152,6 +174,24 @@ class SearchResult:
     snippet: str = ""
     city: str = ""
     industry: str = ""
+    # Only populated by Google Maps results - free, verified business data.
+    phone: str = ""
+    address: str = ""
+    rating: Optional[float] = None
+    reviews: int = 0
+    source: str = "web"
+
+
+def homepage_of(url: str) -> str:
+    """Collapse any deep search-result link to the site's root URL."""
+    p = urlparse(url)
+    return f"{p.scheme or 'https'}://{p.netloc}/"
+
+
+def site_key(url: str) -> str:
+    """Dedup key: lowercase host without a leading www."""
+    netloc = urlparse(url).netloc.lower()
+    return netloc[4:] if netloc.startswith("www.") else netloc
 
 
 def build_queries(cfg: ScraperConfig) -> List[SearchQuery]:
@@ -195,6 +235,14 @@ def build_queries(cfg: ScraperConfig) -> List[SearchQuery]:
             directory_templates = DIRECTORY_QUERIES[:1]
 
         city_queries: List[SearchQuery] = []
+        # Maps queries go first: each returns ~20 real local businesses with
+        # a verified website/phone, so capped runs spend quota on them first.
+        if cfg.serpapi_maps and cfg.serpapi_key:
+            for industry in industries:
+                city_queries.append(SearchQuery(
+                    text=MAPS_QUERY_TEMPLATE.format(industry=industry, city=city),
+                    city=city, industry=industry, kind="maps",
+                ))
         for industry in industries:
             for template in templates:
                 city_queries.append(SearchQuery(
@@ -285,6 +333,67 @@ class SearchEngine:
         self.session = session
         self.cfg = cfg
         self._serpapi_calls_this_run = 0
+        self._cache_path = Path(cfg.serp_cache_file)
+        self._cache: dict = {}
+        if cfg.serp_cache_days > 0 and self._cache_path.exists():
+            try:
+                self._cache = json.loads(self._cache_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                logger.warning("Ignoring unreadable SERP cache %s: %s", self._cache_path, exc)
+
+    async def _serpapi_get(self, params: dict) -> Optional[dict]:
+        """GET SerpAPI JSON, served from the on-disk cache when fresh.
+
+        The free plan is 250 searches/month, so re-running the same query
+        within `serp_cache_days` costs nothing. Only the fields we read
+        are cached (raw responses are ~100KB each).
+        """
+        cache_key = json.dumps({k: v for k, v in params.items() if k != "api_key"}, sort_keys=True)
+        hit = self._cache.get(cache_key)
+        if hit and time.time() - hit["t"] < self.cfg.serp_cache_days * 86400:
+            logger.info("SerpAPI cache hit (0 credits): %s", params.get("q"))
+            return hit["data"]
+
+        self._serpapi_calls_this_run += 1
+        if self._serpapi_calls_this_run > self.cfg.serpapi_monthly_query_budget:
+            logger.warning(
+                "SerpAPI call #%d this run exceeds configured budget of %d - "
+                "continuing anyway, but check your SerpAPI dashboard usage.",
+                self._serpapi_calls_this_run, self.cfg.serpapi_monthly_query_budget,
+            )
+        try:
+            async with self.session.get(
+                SERPAPI_ENDPOINT, params=params,
+                timeout=aiohttp.ClientTimeout(total=max(self.cfg.request_timeout, 30)),
+            ) as resp:
+                data = await resp.json(content_type=None)
+                logger.info("SerpAPI %s status=%s query=%s", params.get("engine"), resp.status, params.get("q"))
+                if resp.status != 200 or not isinstance(data, dict) or data.get("error"):
+                    err = data.get("error") if isinstance(data, dict) else None
+                    logger.warning("SerpAPI error (status=%s): %s", resp.status, err)
+                    return None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("SerpAPI fetch failed for query %r: %s", params.get("q"), exc)
+            return None
+
+        keep = {
+            "organic_results": ("title", "link", "snippet"),
+            "local_results": ("title", "website", "phone", "address", "rating", "reviews", "type"),
+        }
+        slim = {
+            block: [{f: item.get(f) for f in fields} for item in data.get(block) or []]
+            for block, fields in keep.items()
+        }
+        if self.cfg.serp_cache_days > 0:
+            self._cache[cache_key] = {"t": time.time(), "data": slim}
+            try:
+                self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._cache_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self._cache, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(self._cache_path)
+            except OSError as exc:
+                logger.warning("Could not write SERP cache: %s", exc)
+        return slim
 
     async def _fetch(self, url: str, engine_name: str, headers: dict | None = None) -> str:
         try:
@@ -314,57 +423,69 @@ class SearchEngine:
             logger.debug("Could not write debug HTML dump: %s", exc)
 
     async def search_serpapi(self, query: str) -> List[SearchResult]:
-        """Query Bing results via SerpAPI - bypasses Bing's Turnstile bot wall entirely
-        since SerpAPI performs the fetch on their end. Costs 1 search against your
-        SerpAPI plan quota per call.
-        """
+        """Organic web results via SerpAPI (Google by default, localized to
+        Morocco with gl=ma). Costs 1 credit per uncached call."""
         if not self.cfg.serpapi_key:
             logger.debug("SerpAPI skipped: no serpapi_key configured.")
             return []
 
-        self._serpapi_calls_this_run += 1
-        if self._serpapi_calls_this_run > self.cfg.serpapi_monthly_query_budget:
-            logger.warning(
-                "SerpAPI call #%d this run exceeds configured budget of %d - "
-                "continuing anyway, but check your SerpAPI dashboard usage.",
-                self._serpapi_calls_this_run, self.cfg.serpapi_monthly_query_budget,
-            )
+        params = {"engine": self.cfg.serpapi_engine, "q": query, "api_key": self.cfg.serpapi_key}
+        if self.cfg.serpapi_engine == "google":
+            params.update({"gl": "ma", "hl": "fr", "google_domain": "google.co.ma", "num": self.cfg.max_results_per_query})
+        else:
+            # Bing has no Morocco market (fr-MA / cc=MA are rejected) - the
+            # query text already says "Maroc", which is enough.
+            params["count"] = self.cfg.max_results_per_query
 
-        # NOTE: Morocco (MA) is not in Bing's official supported market
-        # list at all - fr-MA is rejected outright ("Unsupported market"),
-        # and cc=MA is rejected too. We deliberately send neither cc nor
-        # mkt and instead rely on "Maroc" already being present in every
-        # query string to bias results toward Morocco.
-        params = {
-            "engine": "bing",
-            "q": query,
-            "api_key": self.cfg.serpapi_key,
-            "count": self.cfg.max_results_per_query,
-        }
-        try:
-            async with self.session.get(
-                SERPAPI_ENDPOINT, params=params,
-                timeout=aiohttp.ClientTimeout(total=self.cfg.request_timeout),
-            ) as resp:
-                data = await resp.json()
-                logger.info("SerpAPI fetch status=%s query=%s", resp.status, query)
-                if resp.status != 200:
-                    err = data.get("error") if isinstance(data, dict) else None
-                    logger.warning("SerpAPI error (status=%s): %s", resp.status, err)
-                    return []
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("SerpAPI fetch failed for query %r: %s", query, exc)
+        data = await self._serpapi_get(params)
+        if data is None:
             return []
 
         results: List[SearchResult] = []
         for item in data.get("organic_results", [])[: self.cfg.max_results_per_query]:
-            href = item.get("link", "")
-            title = item.get("title", "")
-            snippet = item.get("snippet", "")
+            href = item.get("link") or ""
+            title = item.get("title") or ""
+            snippet = item.get("snippet") or ""
             if href and _looks_like_company_site(href) and not _looks_like_listicle_title(title):
                 results.append(SearchResult(title=title, url=href, snippet=snippet))
 
         logger.info("SerpAPI parsed %d usable results for query: %s", len(results), query)
+        return results
+
+    async def search_serpapi_maps(self, query: str, city: str = "") -> List[SearchResult]:
+        """Google Maps local results: real registered businesses with their
+        website, phone, address and rating. Highest-yield discovery source."""
+        if not self.cfg.serpapi_key:
+            return []
+        params = {"engine": "google_maps", "type": "search", "q": query, "hl": "fr", "api_key": self.cfg.serpapi_key}
+        if city in CITY_COORDS:
+            lat, lng = CITY_COORDS[city]
+            params["ll"] = f"@{lat},{lng},12z"
+        else:
+            params["q"] = f"{query} Maroc"
+
+        data = await self._serpapi_get(params)
+        if data is None:
+            return []
+
+        results: List[SearchResult] = []
+        for item in data.get("local_results", []):
+            website = item.get("website") or ""
+            # shortcut: businesses without a website are dropped - the whole
+            # pipeline is keyed by website; keep them if phone-only leads matter.
+            if not website or not _looks_like_company_site(website):
+                continue
+            results.append(SearchResult(
+                title=item.get("title") or "",
+                url=website,
+                snippet=item.get("type") or "",
+                phone=item.get("phone") or "",
+                address=item.get("address") or "",
+                rating=item.get("rating"),
+                reviews=item.get("reviews") or 0,
+                source="maps",
+            ))
+        logger.info("SerpAPI Maps parsed %d businesses with websites for: %s", len(results), query)
         return results
 
     async def search_bing(self, query: str) -> List[SearchResult]:
@@ -442,13 +563,14 @@ class SearchEngine:
     async def search(self, query: str) -> List[SearchResult]:
         results: List[SearchResult] = []
 
-        # SerpAPI first: the one reliable, ToS-compliant engine right now
-        # (Bing scraping hits a Cloudflare Turnstile wall; DuckDuckGo
-        # soft-blocks under repeated automated traffic). If it's not
-        # configured or fails, we still fall through to scraping below.
+        # SerpAPI first: the one reliable, ToS-compliant engine. Bing
+        # scraping hits a Cloudflare Turnstile wall and DuckDuckGo
+        # soft-blocks, so they only run as a fallback when SerpAPI gave
+        # nothing (no key, quota exhausted, outage).
         if "serpapi" in self.cfg.search_engines and self.cfg.serpapi_key:
             results.extend(await self.search_serpapi(query))
-            await asyncio.sleep(self.cfg.search_delay_seconds)
+            if results:
+                return results
 
         if "bing" in self.cfg.search_engines:
             results.extend(await self.search_bing(query))
@@ -473,17 +595,21 @@ async def discover_company_urls(
     seen: Set[str] = set()
 
     for sq in queries:
-        logger.info("Searching: %s", sq.text)
+        logger.info("Searching (%s): %s", sq.kind, sq.text)
         try:
-            results = await engine.search(sq.text)
+            if sq.kind == "maps":
+                results = await engine.search_serpapi_maps(sq.text, sq.city)
+            else:
+                results = await engine.search(sq.text)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Query failed '%s': %s", sq.text, exc)
             continue
 
         for result in results:
-            netloc = urlparse(result.url).netloc.lower()
-            if netloc and netloc not in seen:
-                seen.add(netloc)
+            key = site_key(result.url)
+            if key and key not in seen:
+                seen.add(key)
+                result.url = homepage_of(result.url)
                 result.city = sq.city
                 result.industry = sq.industry
                 yield result

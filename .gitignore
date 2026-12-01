@@ -10,6 +10,7 @@ logs/*.log
 .pytest_cache/
 
 logs/*.html
+output/*.html
 output/*.json
 output/*.csv
 output/*.xlsx

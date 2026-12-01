@@ -37,6 +37,12 @@ search_engines:
   - duckduckgo
   - bing
 
+# SerpAPI: Google (localized gl=ma) for web results + Google Maps for
+# verified local businesses. Identical queries are cached on disk for
+# serp_cache_days so re-runs cost 0 credits.
+serpapi_engine: google
+serpapi_maps: true
+serp_cache_days: 14
 max_results_per_query: 25
 search_delay_seconds: 1.5
 # serpapi_key is intentionally NOT set here - it's loaded from the

@@ -394,9 +394,7 @@ conversation, still relevant if the user wants to continue):
 
 ## Reminder: rotate the SerpAPI key
 
-The key in `.env` (`SERPAPI_KEY=9513148803...`) has been shared in this
-chat log more than once now. Rotate it on the SerpAPI dashboard before
-this project is ever made public (repo, zip, screenshot).
+Keep `SERPAPI_KEY` strictly inside local `.env` (gitignored) and rotate it on the SerpAPI dashboard if it was ever shared in chat logs or screenshots before making the repo public.
 
 ## Environment
 

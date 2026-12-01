@@ -19,6 +19,7 @@ FAKE_DOMAINS = {
     "example.com", "example.org", "test.com", "domain.com", "yourdomain.com",
     "sentry.io", "wixpress.com", "godaddy.com", "schema.org", "w3.org",
     "email.com", "yourcompany.com", "company.com", "acme.com",
+    "wordpress.org", "gravatar.com", "cloudflare.com", "googleapis.com",
     # French/generic template placeholder domains commonly left in contact
     # form HTML (e.g. a form field's placeholder="you@entreprise.ma" that
     # gets swept up by a plain-text/regex email scan).
@@ -26,6 +27,10 @@ FAKE_DOMAINS = {
     "company.ma", "yourwebsite.com", "votresite.com", "monsite.com",
     "domaine.ma", "site.ma",
 }
+
+FAKE_DOMAIN_SUFFIXES = (
+    ".sentry.io", ".wixpress.com", ".wordpress.org", ".cloudflare.com",
+)
 
 # Generic single-word "placeholder domain" patterns: a domain whose only
 # label (before the TLD) is a bare generic noun like "company"/"entreprise"
@@ -40,10 +45,13 @@ _PLACEHOLDER_DOMAIN_LABELS = {
 FAKE_LOCAL_PARTS = {
     "no-reply", "noreply", "donotreply", "postmaster", "abuse", "webmaster",
     "john", "jane", "johndoe", "janedoe", "yourname", "firstname", "lastname",
-    "example", "sample", "test", "testuser", "placeholder",
+    "example", "sample", "test", "testuser", "placeholder", "vous", "votre.nom",
 }
 
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
+ASSET_EXTENSIONS = (
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
+    ".js", ".mjs", ".css", ".map", ".woff", ".woff2", ".ttf", ".eot",
+)
 
 BUSINESS_PREFIXES = (
     "contact", "info", "hr", "jobs", "careers", "internship", "recrutement",
@@ -73,13 +81,16 @@ def is_valid_business_email(email: str) -> bool:
     """Return True if the email passes syntax + heuristic sanity checks."""
     email = normalize_email(email)
 
-    if email.endswith(IMAGE_EXTENSIONS):
+    if email.endswith(ASSET_EXTENSIONS):
         return False
     if not EMAIL_REGEX.fullmatch(email):
         return False
 
     local, _, domain = email.partition("@")
-    if domain in FAKE_DOMAINS:
+    if domain in FAKE_DOMAINS or domain.endswith(FAKE_DOMAIN_SUFFIXES):
+        return False
+    # Reject npm/CDN package specifier strings like "pkg@1.2.3" misparsed as emails
+    if re.fullmatch(r"\d+(?:\.\d+)+", domain):
         return False
     # Domain's first label is a bare generic noun like "entreprise" or
     # "company" - a placeholder regardless of which TLD it's paired with.

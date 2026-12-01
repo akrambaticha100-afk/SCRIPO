@@ -45,6 +45,7 @@ def cfg():
     c.serpapi_key = "fake-test-key"
     c.serpapi_monthly_query_budget = 250
     c.max_results_per_query = 10
+    c.serp_cache_days = 0  # never read/write the real output/serp_cache.json
     return c
 
 

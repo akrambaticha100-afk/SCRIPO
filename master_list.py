@@ -25,6 +25,7 @@ import json
 import logging
 from pathlib import Path
 from typing import Dict, List
+from urllib.parse import urlparse
 
 from company import Company
 
@@ -68,6 +69,10 @@ class MasterListStore:
             c.status = row.get("status", "active")
             c.recheck_failures = row.get("recheck_failures", 0)
             c.date_crawled = row.get("date_crawled", c.date_crawled)
+            c.address = row.get("address", "")
+            c.rating = row.get("rating")
+            c.reviews = row.get("reviews", 0)
+            c.source = row.get("source", "web")
             c.finalize_score()
             companies[row["website"]] = c
         return companies
@@ -96,6 +101,10 @@ class MasterListStore:
                     "status": c.status,
                     "recheck_failures": c.recheck_failures,
                     "date_crawled": c.date_crawled,
+                    "address": c.address,
+                    "rating": c.rating,
+                    "reviews": c.reviews,
+                    "source": c.source,
                 }
                 for c in companies_by_website.values()
             ],
@@ -116,10 +125,23 @@ class MasterListStore:
         bumps, status -> active). A company that's brand new to the
         master list gets added as-is. Mutates and returns `master`.
         """
+        by_host = {
+            urlparse(url).netloc.lower().removeprefix("www."): url
+            for url in master
+            if urlparse(url).netloc
+        }
         for company in run_companies:
             existing = master.get(company.website)
             if existing is None:
+                host = urlparse(company.website).netloc.lower().removeprefix("www.")
+                canon_url = by_host.get(host)
+                if canon_url is not None:
+                    existing = master.get(canon_url)
+            if existing is None:
                 master[company.website] = company
+                host = urlparse(company.website).netloc.lower().removeprefix("www.")
+                if host:
+                    by_host[host] = company.website
             else:
                 existing.merge(company)
         return master

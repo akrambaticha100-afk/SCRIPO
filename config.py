@@ -51,6 +51,13 @@ class ScraperConfig:
     serpapi_key: Optional[str] = None
     # Soft per-run budget guard - just logs a warning past this count, never blocks a run.
     serpapi_monthly_query_budget: int = 250
+    # "google" supports Morocco localization (gl=ma); "bing" does not.
+    serpapi_engine: str = "google"
+    # Google Maps local results: the highest-yield source of real companies.
+    serpapi_maps: bool = True
+    # Identical SerpAPI queries within this many days are served from disk (0 = off).
+    serp_cache_file: Path = BASE_DIR / "output" / "serp_cache.json"
+    serp_cache_days: int = 14
 
     # --- Crawling ---------------------------------------------------------
     max_crawl_depth: int = 2
@@ -71,6 +78,7 @@ class ScraperConfig:
     checkpoint_file: Path = BASE_DIR / "output" / "checkpoint.json"
     excel_filename: str = "companies.xlsx"
     csv_filename: str = "companies.csv"
+    report_filename: str = "report.html"
 
     # --- Master list / freshness -------------------------------------------
     # master_list_file persists across runs (weeks apart) unlike
@@ -134,6 +142,7 @@ class ScraperConfig:
         cfg.logs_dir = Path(cfg.logs_dir)
         cfg.checkpoint_file = Path(cfg.checkpoint_file)
         cfg.master_list_file = Path(cfg.master_list_file)
+        cfg.serp_cache_file = Path(cfg.serp_cache_file)
 
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
         cfg.logs_dir.mkdir(parents=True, exist_ok=True)

@@ -1,183 +1,113 @@
-# Morocco Company Scraper
+# SCRIPO — Moroccan Tech Internship Discovery & Outreach Engine
 
-Automatically discover Moroccan tech companies (Rabat, Salé, Technopolis,
-Casablanca, Mohammedia, Kénitra) and collect **publicly available**
-business contact information — built to help students find internship
-(stage/PFE/PFA) opportunities.
+[![Tests](https://github.com/akrambaticha100-afk/SCRIPO/actions/workflows/tests.yml/badge.svg)](https://github.com/akrambaticha100-afk/SCRIPO/actions/workflows/tests.yml)
 
-> ⚖️ **Ethical use only.** This tool only collects information that is
-> already public (company websites, public LinkedIn company pages, etc).
-> It respects `robots.txt`, does not bypass logins or CAPTCHAs, and skips
-> any site that blocks automated access. See [Constraints](#constraints).
+**SCRIPO** discovers Moroccan tech companies across Casablanca, Rabat, Technopolis, Salé, Mohammedia, and Kénitra, crawls their public websites and career pages, ranks every company on a **0–100 Lead Score**, and generates an interactive **HTML Outreach Cockpit** (`output/report.html`) plus a 3-sheet **Excel workbook** (`output/companies.xlsx`).
+
+Built to turn PFE / PFA / internship hunting from manual tab-surfing into a structured, high-signal outreach pipeline.
+
+> **Ethical & public-only:** SCRIPO collects strictly public business contact data, honors `robots.txt` by default, never logs into gated platforms, and skips sites behind bot walls or CAPTCHAs.
 
 ---
 
-## Features
+## Highlights
 
-- 🔎 **Automatic discovery** via DuckDuckGo/Bing search across every
-  city × industry combination — no hardcoded company list.
-- 🕷️ **Async crawler** (aiohttp + BeautifulSoup) that follows internal
-  links (contact, about, careers, internship pages) up to a configurable
-  depth, with retries, timeouts, and per-host rate limiting.
-- 📧 **Email extraction & validation** — finds `contact@`, `hr@`,
-  `jobs@`, `careers@`, `internship@`, `recrutement@`, `support@`,
-  `admin@`-style addresses, deduplicates, normalizes, and filters fakes.
-- ☎️ Moroccan phone number extraction.
-- 🔗 Social links: LinkedIn company page, Facebook, Instagram.
-- 🧠 **Technology & internship keyword detection** (Python, Laravel,
-  Django, React, AWS, Docker, "Stage", "PFE", "Alternance", etc).
-- ⭐ **Internship Probability scoring** (1–5 stars) with a plain-language
-  reason for every company.
-- 📊 Exports to `companies.xlsx` (styled, filterable) and `companies.csv`.
-- 💾 Checkpoint/resume — interrupt the crawl any time and pick up where
-  you left off with `--resume`.
-- 📈 Progress bars, structured logging, and a run summary.
+- **Dual SerpAPI Discovery + Disk Cache:** Queries **Google Maps** (`engine=google_maps` with GPS anchors per Moroccan city for verified business websites, phone numbers, addresses, and ratings) alongside **Morocco-localized Google Search** (`gl=ma`), with graceful fallback to DuckDuckGo/Bing. Responses are cached in `output/serp_cache.json` for 14 days so repeated runs burn **0 API credits**.
+- **Weighted Round-Robin City Sampling:** Configurable city weights (`Casablanca: 0.6`, `Rabat: 0.4` + light coverage on satellite tech hubs) interleaved across queries so even short `--max-queries` runs sample cities proportionally.
+- **Async Site Crawler + Playwright SPA Fallback:** Prioritizes `/contact`, `/carrieres`, `/recrutement`, and `/stages` pages with per-host rate limiting, non-blocking `robots.txt` checks, and automatic headless Chromium re-rendering when a career page is an empty JS shell.
+- **High-Precision Extraction:**
+  - Parses `schema.org/JobPosting` JSON-LD, anchor job titles, and static heading/bullet openings.
+  - Recovers `mailto:`, Cloudflare `data-cfemail` XOR-protected addresses, and `[at]`/`[dot]` obfuscated emails while rejecting placeholders, Sentry/Wix telemetry domains, and JS/CSS asset strings.
+  - Word-boundary tech stack detection (eliminating false positives such as `WhatsApp` -> `SAP` or French *point de vue* -> `Vue.js`).
+  - Canonical `+212` Moroccan phone normalization and clean brand-name extraction (`JSON-LD Organization` -> `og:site_name` -> domain-matched `<title>` segment).
+- **0–100 Lead Score + 1–5 Star Rating:** Separates companies actively advertising internships with a reachable HR/recruitment email from generic mentions.
+- **Persistent Cross-Run Master Store:** `output/master_list.json` accumulates companies across runs (deduplicating `www.` and apex domains) and tracks freshness (`active` / `stale` / `dead`) via `--recheck-stale`.
+- **Interactive HTML Outreach Cockpit (`output/report.html`):**
+  - Search by company, tech stack, role, or personal note; filter by city, industry, direct email, or active internship offers.
+  - **1-Click Gmail & Mail App Drafts** pre-filled in French and tailored to the company's actual internship posting and detected stack.
+  - **Built-in Application CRM** (`To contact`, `Shortlisted`, `Applied`, `Interview`, `Skipped` + private notes) persisted in `localStorage` with 1-click **Tracker CSV** export.
+- **3-Sheet Excel Workbook (`output/companies.xlsx`):** Styled `Leads` table with conditional-formatting data bars and clickable `mailto:`/web links, a dedicated `Openings` sheet (one row per position), and an executive `Summary` sheet.
 
 ---
 
-## Project Structure
+## Project Layout
 
-```
-morocco-company-scraper/
-├── app.py               # Entrypoint / orchestrator
-├── crawler.py            # Async site crawler
-├── search.py              # Search-engine based discovery
-├── extractor.py           # HTML -> structured data extraction
-├── company.py              # Company dataclass + scoring logic
-├── linkedin.py              # Public LinkedIn company URL helpers
-├── export.py                # Excel / CSV export
-├── email_validator.py        # Email syntax validation & dedup
-├── config.py                  # Config loader (YAML + env)
-├── logger.py                   # Logging + run statistics
-├── utils.py                     # Phones, robots.txt, rate limiter, checkpoints
-├── requirements.txt
-├── config.yaml
-├── output/                       # companies.xlsx / companies.csv / checkpoint.json
-├── logs/                          # scraper.log
-└── tests/                          # pytest unit tests
+```text
+SCRIPO/
+├── app.py               # CLI entrypoint & async orchestrator
+├── search.py            # Google Maps + Google Web (SerpAPI + disk cache) + fallbacks
+├── crawler.py           # Async BFS site crawler + Playwright SPA career fallback
+├── extractor.py         # Emails (incl. Cloudflare cfemail), jobs, clean names, stack
+├── company.py           # Company model, 1–5 star score, and 0–100 Lead Score
+├── master_list.py       # Cross-run master store & stale/dead lead lifecycle
+├── report.py            # Self-contained HTML Outreach Cockpit generator
+├── export.py            # 3-sheet Excel workbook (Leads / Openings / Summary) + CSV
+├── email_validator.py   # Email de-artifacting, validation & placeholder filtering
+├── linkedin.py          # Public LinkedIn company URL normalization
+├── utils.py             # +212 phone parser, async robots.txt, rate limiter, Playwright
+├── config.py            # Typed config loader (config.yaml + .env overrides)
+├── config.yaml          # Default cities, weights, industries, and crawl settings
+└── tests/               # Offline pytest suite (98 unit & regression tests)
 ```
 
 ---
 
-## Installation
+## Quick Start
 
 ```bash
-git clone <this-repo-url> morocco-company-scraper
-cd morocco-company-scraper
+git clone https://github.com/akrambaticha100-afk/SCRIPO.git
+cd SCRIPO
 
-python3 -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+python -m venv .venv
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
+# macOS / Linux:
+source .venv/bin/activate
 
 pip install -r requirements.txt
 
-# Optional, only needed if you extend the crawler to use Playwright
-# for JS-heavy sites:
+# Optional: enables headless Chromium fallback on JS-only career pages
 playwright install chromium
 ```
 
----
+Create a `.env` file from `.env.example` and add your [SerpAPI](https://serpapi.com/) key (free tier includes 250 searches/month):
 
-## Configuration
-
-Edit `config.yaml` to change target cities, industries, crawl depth,
-concurrency, or output filenames:
-
-```yaml
-cities:
-  - Rabat
-  - Casablanca
-industries:
-  - Software Development
-  - Cybersecurity
-max_crawl_depth: 2
-max_pages_per_site: 12
-concurrent_requests: 8
+```ini
+SERPAPI_KEY=your_serpapi_key_here
 ```
 
-Environment variable overrides (optional, see `.env.example`):
-
-| Variable               | Purpose                          |
-|-------------------------|-----------------------------------|
-| `SCRAPER_LOG_LEVEL`      | `DEBUG` / `INFO` / `WARNING`      |
-| `SCRAPER_CONCURRENCY`     | Overrides `concurrent_requests`   |
-
 ---
 
-## Running
+## Usage
 
 ```bash
-# Full run using config.yaml
-python app.py
-
-# Quick smoke test — limit to 10 search queries
+# Quick discovery + crawl run (uses at most 10 queries; cached for 14 days)
 python app.py --max-queries 10
 
-# Discovery only, skip crawling (fast dry run)
-python app.py --max-queries 20 --no-crawl
+# Full run across all configured cities & industries
+python app.py
 
-# Resume an interrupted run from the last checkpoint
+# Regenerate HTML / Excel / CSV from the existing master list (0 API credits)
+python app.py --export-only
+
+# Re-verify companies not seen in the last 30 days
+python app.py --recheck-stale 30 --max-queries 0
+
+# Resume an interrupted crawl from output/checkpoint.json
 python app.py --resume
-
-# Use a custom config file
-python app.py --config my_config.yaml
 ```
 
-Outputs land in `output/companies.xlsx` and `output/companies.csv`.
-Logs are written to `logs/scraper.log` and echoed to the console.
+After running, open **`output/report.html`** in any browser to filter leads, launch pre-filled Gmail drafts, and track your applications, or open **`output/companies.xlsx`** in Excel.
 
 ---
 
-## Example Output (Excel columns)
+## Testing
 
-| Company | Website | City | Industry | Email | Phone | LinkedIn | Careers | Facebook | Instagram | Internship Probability | Technologies | Notes | Date Crawled |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Acme Tech | https://acmetech.ma | Rabat | Software Development | hr@acmetech.ma | +212522123456 | linkedin.com/company/acmetech | acmetech.ma/careers | | | ★★★★☆ | Python; Django; AWS | internship-related terms found (pfe, stage); dedicated careers page detected | 2026-07-13 |
-
----
-
-## Running Tests
+All tests are offline and mocked (0 network calls, 0 API credits):
 
 ```bash
-pytest tests/ -v
+python -m pytest tests -v
 ```
-
----
-
-## Troubleshooting
-
-| Issue | Likely Cause | Fix |
-|---|---|---|
-| No companies discovered | Search engines are rate-limiting/blocking your IP | Lower `search_delay_seconds` increase, reduce `max_results_per_query`, or wait and retry |
-| Many `Failed to fetch` warnings | Site blocks bots or is behind Cloudflare | Expected — the scraper skips protected sites per its ethical constraints |
-| Excel file won't open | Run interrupted mid-export | Re-run `python app.py --resume`; the writer always writes a fresh file on success |
-| Very few emails found | Company hides contact info behind a form/JS widget | Expected for JS-heavy SPA sites; consider extending `crawler.py` with Playwright rendering |
-| `ModuleNotFoundError` | Dependencies not installed | Re-run `pip install -r requirements.txt` inside your virtualenv |
-
----
-
-## Screenshots
-
-_placeholder — add screenshots of `companies.xlsx` and console output here._
-
-```
-[ progress bar screenshot ]
-[ excel output screenshot ]
-```
-
----
-
-## Constraints
-
-This project intentionally **does not**:
-
-- Bypass authentication, CAPTCHAs, or other technical protections.
-- Scrape private LinkedIn profile data or any non-public information.
-- Ignore `robots.txt` (crawler respects it by default; see `respect_robots_txt`).
-- Attempt to evade anti-bot protections — sites that block automated
-  access are simply skipped.
-
-Always confirm you are complying with each target site's Terms of Use
-before running large-scale crawls.
 
 ---
 

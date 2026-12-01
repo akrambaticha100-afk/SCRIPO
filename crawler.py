@@ -18,7 +18,7 @@ from bs4 import BeautifulSoup
 
 from company import Company
 from config import ScraperConfig
-from extractor import extract_from_html
+from extractor import clean_name_hint, extract_from_html
 from logger import RunStats, get_logger
 from utils import HostRateLimiter, PlaywrightRenderer, RobotsChecker, classify_link, guess_career_urls, normalize_url, same_domain
 
@@ -107,7 +107,7 @@ class SiteCrawler:
 
     async def crawl(self, homepage_url: str, name_hint: str = "") -> Company:
         """Crawl a company's website and return a populated Company object."""
-        company = Company(name=name_hint or urlparse(homepage_url).netloc, website=homepage_url)
+        company = Company(name=clean_name_hint(name_hint, homepage_url), website=homepage_url)
         visited: Set[str] = set()
         to_visit: List[tuple] = [(homepage_url, "home", 0)]
 
@@ -177,22 +177,29 @@ class SiteCrawler:
 
             self.stats.emails_found += len(result.emails)
 
+            discovered_links = (
+                self._discover_links(html, homepage_url)
+                if depth < self.cfg.max_crawl_depth
+                else []
+            )
+            for link_url, link_category in discovered_links:
+                if link_url not in visited:
+                    to_visit.append((link_url, link_category, depth + 1))
+
             # Right after the homepage loads, also queue a handful of
-            # common career-page paths directly. Some sites render their
-            # nav menu via JS, so the static HTML crawl never sees an
-            # actual <a href> to /carrieres even though the page exists -
-            # guessing the path directly catches those.
-            if url == homepage_url and depth == 0:
+            # common career-page paths (plus /contact if no contact link
+            # was in static HTML) to catch sites with JS-rendered nav menus.
+            if url == homepage_url and depth == 0 and depth < self.cfg.max_crawl_depth:
                 already_queued = {u for u, _c, _d in to_visit} | visited
-                for guessed_url in guess_career_urls(homepage_url):
+                guessed_careers = guess_career_urls(homepage_url)
+                for guessed_url in guessed_careers:
                     if guessed_url not in already_queued:
                         to_visit.append((guessed_url, "careers", depth + 1))
                         already_queued.add(guessed_url)
-
-            if depth < self.cfg.max_crawl_depth:
-                for link_url, link_category in self._discover_links(html, homepage_url):
-                    if link_url not in visited:
-                        to_visit.append((link_url, link_category, depth + 1))
+                if guessed_careers and not any(cat == "contact" for _u, cat in discovered_links):
+                    contact_guess = normalize_url("/contact", homepage_url)
+                    if contact_guess not in already_queued:
+                        to_visit.append((contact_guess, "contact", depth + 1))
 
         self.stats.companies_crawled += 1
         company.finalize_score()

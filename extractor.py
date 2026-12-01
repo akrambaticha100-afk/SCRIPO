@@ -17,9 +17,10 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
-from company import INTERNSHIP_KEYWORDS, TECH_KEYWORDS
+from company import INTERNSHIP_KEYWORDS, INTERNSHIP_LISTING_KEYWORDS, TECH_KEYWORDS
 from email_validator import clean_email_set, extract_emails
-from utils import extract_phones
+from linkedin import normalize_linkedin_url
+from utils import classify_link, extract_phones
 
 
 @dataclass
@@ -46,23 +47,38 @@ SOCIAL_PATTERNS = {
     "linkedin": re.compile(r"linkedin\.com/company/[^\s\"'<>]+", re.I),
 }
 
-# Anchor text under a careers page that looks like an actual job/internship
-# posting title, not generic nav ("Careers", "About Us", etc.). Requires
-# either an internship keyword or a recognizable job-posting marker word.
-JOB_TITLE_MARKERS = INTERNSHIP_KEYWORDS + [
-    "poste", "offre", "recrute", "développeur", "developer", "ingénieur",
-    "ingenieur", "technicien", "consultant", "analyste", "chef de projet",
+# Anchor/heading text under a careers page that looks like an actual
+# job/internship posting title rather than commercial agency copy.
+# Note: bare "offre" / "poste" are intentionally excluded because in French
+# "Notre offre" / "Voir l'offre" almost always mean commercial pricing/services.
+JOB_TITLE_MARKERS = INTERNSHIP_LISTING_KEYWORDS + [
+    "recrute", "développeur", "developpeur", "developer", "ingénieur",
+    "ingenieur", "engineer", "devops", "architecte", "technicien",
+    "consultant", "analyste", "analyst", "data scientist", "chef de projet",
+    "product owner", "scrum master", "full stack", "fullstack", "full-stack",
+    "frontend", "front-end", "front end", "backend", "back-end", "back end",
+    "ui/ux", "ux/ui", "testeur",
 ]
 
-# Generic nav/footer link text that should NOT be treated as a job title
-# even if it happens to contain a marker word (e.g. a nav link literally
-# titled "Nos offres" pointing at the careers page itself).
+# Generic nav/footer link text and commercial/CTA button copy that must NOT
+# be treated as a job title.
 JOB_TITLE_NAV_NOISE = {
     "carrieres", "carrières", "careers", "recrutement", "nos offres",
     "offres d'emploi", "offres de stage", "voir toutes les offres",
     "voir plus", "en savoir plus", "postuler", "candidature spontanée",
     "espace recrutement", "rejoignez-nous", "nous rejoindre",
+    "postes ouverts", "postes ouverts.", "voir les postes", "voir les offres",
+    "recrutement it",
 }
+
+_JOB_NOISE_RE = re.compile(
+    r"^(?:0\s+|aucune?\s+|voir\b|découvrir\b|decouvrir\b|consulter\b|consultez\b|"
+    r"postuler\b|demander\b|contactez\b|suivez\b|organisez\b|recruter\s+un\b|"
+    r"notre\s+offre\b|nos\s+offres\b|offres?\s+(?:de|et|vip|locale|multi)\b)|"
+    r"\b(?:freelance|tarifs?|devis|site\s+vitrine|site\s+e-commerce|"
+    r"developer\s+stories|spontaneous\s+application|open\s+sollicitaties)\b",
+    re.I,
+)
 
 
 # --- Company name extraction -----------------------------------------------
@@ -151,12 +167,15 @@ def _extract_og_site_name(soup: BeautifulSoup) -> str:
     return ""
 
 
+_TITLE_SEP_RE = re.compile(r"\s*\|\s*|\s+[–—\-]\s+|\s*:\s+")
+
+
 def _best_segment(text: str, domain_label: str) -> str:
     """Split text on common title separators and return the segment that
     best matches the site's domain (brand names usually show up in both).
-    Falls back to the first segment if nothing matches the domain, unless
-    that segment itself looks like a generic descriptor phrase."""
-    segments = [s.strip() for s in re.split(r"\s*[|\-–—:]\s*", text) if s.strip()]
+    In-word hyphens (e.g. 'E-Solution') are preserved because hyphens
+    only split when surrounded by whitespace."""
+    segments = [s.strip() for s in _TITLE_SEP_RE.split(text) if s.strip()]
     if not segments:
         return ""
 
@@ -174,20 +193,30 @@ def _best_segment(text: str, domain_label: str) -> str:
 
 def _clean_name_candidate(candidate: str, domain_label: str) -> str:
     """Reject placeholder junk outright; run anything long or separator-
-    laden (a tagline stuck onto an otherwise-good name, e.g. "Modcod |
-    Keeping you Securely Connected") through the same segment-matching
-    used for raw <title> tags. Trusted sources (JSON-LD Organization,
-    og:site_name) still need this - they aren't immune to SEO-stuffing
-    or leaking a full page title into a "site name" field."""
+    laden (a tagline stuck onto an otherwise-good name, e.g. 'Modcod |
+    Keeping you Securely Connected') through segment-matching while
+    preserving hyphenated brand names like 'E-Solution'."""
     candidate = candidate.strip()
-    if not candidate or _is_placeholder_name(candidate):
+    if len(candidate) < 2 or _is_placeholder_name(candidate):
         return ""
-    if len(candidate) <= 40 and not re.search(r"[|\-–—:]", candidate):
+    if len(candidate) <= 40 and not _TITLE_SEP_RE.search(candidate):
         return candidate
     segment = _best_segment(candidate, domain_label)
     if segment and not _is_placeholder_name(segment):
         return segment
     return "" if len(candidate) > 40 else candidate
+
+
+def clean_name_hint(name_hint: str, url: str) -> str:
+    """Clean a search-result title hint for a given URL before crawling."""
+    domain = re.sub(r"^www\.", "", urlparse(url).netloc.lower())
+    domain_label = domain.split(".")[0] if domain else ""
+    cleaned = _clean_name_candidate(name_hint, domain_label) if name_hint else ""
+    if cleaned:
+        return cleaned
+    if domain_label:
+        return re.sub(r"[-_]+", " ", domain_label).title()
+    return name_hint or domain
 
 
 def _extract_company_name(soup: BeautifulSoup, url: str, raw_title: str) -> str:
@@ -215,9 +244,88 @@ def _find_social_links(soup: BeautifulSoup) -> dict:
     found = {"linkedin": ""}
     for a in soup.find_all("a", href=True):
         href = a["href"]
-        for key, pattern in SOCIAL_PATTERNS.items():
-            if not found[key] and pattern.search(href):
-                found[key] = href.split("?")[0]
+        if not found["linkedin"] and SOCIAL_PATTERNS["linkedin"].search(href):
+            found["linkedin"] = normalize_linkedin_url(href) or href.split("?")[0]
+    return found
+
+
+_CF_EMAIL_HREF_RE = re.compile(r"/cdn-cgi/l/email-protection#([0-9a-fA-F]{4,})")
+_OBFUSCATED_EMAIL_RE = re.compile(
+    r"\b([a-zA-Z0-9._%+\-]{2,64})\s*(?:\[at\]|\(at\)|\{at\}|\s+at\s+|\s*@\s*)\s*"
+    r"([a-zA-Z0-9.\-]{2,120})\s*(?:\[dot\]|\(dot\)|\{dot\}|\s+dot\s+|\.)\s*([a-zA-Z]{2,12})\b",
+    re.I,
+)
+
+# Word-boundary patterns prevent classic French/web false positives:
+# "whatsapp" -> sap, "point de vue" -> vue, "javascript" -> java, "acme.net" -> .net.
+_TECH_PATTERNS = {
+    "python": re.compile(r"\bpython\b", re.I),
+    "java": re.compile(r"\bjava\b", re.I),
+    "javascript": re.compile(r"\bjavascript\b", re.I),
+    "typescript": re.compile(r"\btypescript\b", re.I),
+    "php": re.compile(r"\bphp\b", re.I),
+    "laravel": re.compile(r"\blaravel\b", re.I),
+    "django": re.compile(r"\bdjango\b", re.I),
+    "fastapi": re.compile(r"\bfastapi\b", re.I),
+    ".net": re.compile(r"(?:(?<![\w.\-])\.net\b|\bdotnet\b|\basp\.net\b|\bc#(?![\w]))", re.I),
+    "node.js": re.compile(r"\bnode\.?js\b", re.I),
+    "react": re.compile(r"\breact(?:\.?js|\s+native)?\b", re.I),
+    "next.js": re.compile(r"\bnext\.?js\b", re.I),
+    "angular": re.compile(r"\bangular(?:\.?js)?\b", re.I),
+    "vue.js": re.compile(r"\b(?:vue\.?js|nuxt(?:\.?js)?)\b", re.I),
+    "spring": re.compile(r"\bspring(?:\s*boot)?\b", re.I),
+    "flutter": re.compile(r"\bflutter\b", re.I),
+    "kotlin": re.compile(r"\bkotlin\b", re.I),
+    "swift": re.compile(r"\bswift(?:ui)?\b", re.I),
+    "aws": re.compile(r"\baws\b|\bamazon web services\b", re.I),
+    "azure": re.compile(r"\bazure\b", re.I),
+    "gcp": re.compile(r"\bgcp\b|\bgoogle cloud\b", re.I),
+    "docker": re.compile(r"\bdocker\b", re.I),
+    "kubernetes": re.compile(r"\bkubernetes\b|\bk8s\b", re.I),
+    "postgresql": re.compile(r"\bpostgres(?:ql)?\b", re.I),
+    "mongodb": re.compile(r"\bmongodb\b", re.I),
+    "oracle": re.compile(r"\boracle\b", re.I),
+    "sap": re.compile(r"\bsap\b", re.I),
+    "cisco": re.compile(r"\bcisco\b", re.I),
+}
+
+_INTERNSHIP_PAGE_PATTERNS = {
+    kw: re.compile(rf"\b{re.escape(kw)}s?\b", re.I) for kw in INTERNSHIP_KEYWORDS
+}
+_INTERNSHIP_LISTING_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(k) for k in INTERNSHIP_LISTING_KEYWORDS) + r")\b",
+    re.I,
+)
+
+
+def decode_cfemail(hex_blob: str) -> str:
+    """Decode Cloudflare's XOR-encoded `data-cfemail` hex string."""
+    hex_blob = hex_blob.strip()
+    if len(hex_blob) < 6 or len(hex_blob) % 2 != 0:
+        return ""
+    try:
+        key = int(hex_blob[:2], 16)
+        raw = bytes(int(hex_blob[i : i + 2], 16) ^ key for i in range(2, len(hex_blob), 2))
+        return raw.decode("utf-8", errors="ignore").strip()
+    except ValueError:
+        return ""
+
+
+def _extract_cloudflare_and_obfuscated_emails(soup: BeautifulSoup, text_content: str) -> Set[str]:
+    found: Set[str] = set()
+    for tag in soup.find_all(attrs={"data-cfemail": True}):
+        decoded = decode_cfemail(str(tag.get("data-cfemail") or ""))
+        if decoded:
+            found.add(decoded)
+    for a in soup.find_all("a", href=True):
+        m = _CF_EMAIL_HREF_RE.search(a["href"])
+        if m:
+            decoded = decode_cfemail(m.group(1))
+            if decoded:
+                found.add(decoded)
+    for m in _OBFUSCATED_EMAIL_RE.finditer(text_content):
+        if any(tok in m.group(0).lower() for tok in ("[at]", "(at)", "{at}", " at ", "[dot]", "(dot)")):
+            found.add(f"{m.group(1)}@{m.group(2)}.{m.group(3)}")
     return found
 
 
@@ -260,70 +368,69 @@ def _extract_jsonld_job_postings(soup: BeautifulSoup) -> List[str]:
     return titles
 
 
-def _extract_link_based_job_titles(soup: BeautifulSoup) -> List[str]:
+def _is_plausible_job_title(raw_text: str) -> str:
+    """Return normalized job title if `raw_text` looks like a real opening, else ''."""
+    text = " ".join(raw_text.split()).strip(" —–-|•→↗")
+    if not text or len(text) > 95:
+        return ""
+    words = text.split()
+    if len(words) < 2 or len(words) > 12:
+        return ""
+    text_lower = text.lower()
+    if text_lower in JOB_TITLE_NAV_NOISE or _JOB_NOISE_RE.search(text_lower):
+        return ""
+    if not any(marker in text_lower for marker in JOB_TITLE_MARKERS):
+        return ""
+    return text
+
+
+def _link_points_to_job(href: str) -> bool:
+    cat = classify_link(href)
+    if cat in ("careers", "internship"):
+        return True
+    low = href.lower()
+    return any(tok in low for tok in ("/offre", "/poste", "/vacanc", "/opening", "/position"))
+
+
+def _extract_link_based_job_titles(soup: BeautifulSoup, on_careers_page: bool = False) -> List[str]:
     """Fallback: anchor-link text that plausibly names a specific job/
-    internship posting rather than a generic careers-page nav link."""
+    internship posting rather than generic nav or commercial service links."""
     titles: List[str] = []
     seen_lower: Set[str] = set()
 
     for a in soup.find_all("a", href=True):
-        text = a.get_text(strip=True)
-        if not text or len(text) > 120:
+        if not on_careers_page and not _link_points_to_job(a["href"]):
             continue
-        text_lower = text.lower()
-        if text_lower in JOB_TITLE_NAV_NOISE:
+        title = _is_plausible_job_title(a.get_text(" ", strip=True))
+        if not title:
             continue
-        if not any(marker in text_lower for marker in JOB_TITLE_MARKERS):
-            continue
-        # Require at least 2 words - filters out bare single-word nav
-        # items like "Stages" (the section link) while keeping actual
-        # postings like "Stage PFE - Développeur Backend".
-        if len(text.split()) < 2:
-            continue
-        if text_lower not in seen_lower:
-            seen_lower.add(text_lower)
-            titles.append(text)
+        key = title.lower()
+        if key not in seen_lower:
+            seen_lower.add(key)
+            titles.append(title)
 
-    return titles[:30]  # cap - a single page shouldn't realistically list more
+    return titles[:30]
 
 
-# Tags worth scanning for plain-text (non-linked) job titles. Many small
-# agency sites list current openings as a heading or bullet point rather
-# than a hyperlink - e.g. "<h3>Stagiaire PFE - Développeur Web</h3>" or
-# "<li>Stage PFE - Data Analyst</li>" with no <a> wrapping it at all.
+# Tags worth scanning for plain-text (non-linked) job titles on career pages.
 _TEXT_JOB_TITLE_TAGS = ("h1", "h2", "h3", "h4", "li", "strong", "b")
 
 
 def _extract_text_based_job_titles(soup: BeautifulSoup) -> List[str]:
-    """Scan heading/list-item text for job-title-shaped strings.
-
-    Only meaningful on pages already classified as careers/internship
-    pages (see page_category in extract_from_html) - on a generic page,
-    a heading containing "stage" is far more likely to be unrelated
-    prose than an actual job posting, so this is deliberately NOT run
-    on every page.
-    """
+    """Scan heading/list-item text for job-title-shaped strings on career pages."""
     titles: List[str] = []
     seen_lower: Set[str] = set()
 
     for tag in soup.find_all(_TEXT_JOB_TITLE_TAGS):
-        # Skip tags that are themselves inside an <a> - already covered
-        # by _extract_link_based_job_titles, avoid double-counting.
         if tag.find_parent("a"):
             continue
-        text = tag.get_text(strip=True)
-        if not text or len(text) > 120:
+        title = _is_plausible_job_title(tag.get_text(" ", strip=True))
+        if not title:
             continue
-        text_lower = text.lower()
-        if text_lower in JOB_TITLE_NAV_NOISE:
-            continue
-        if not any(marker in text_lower for marker in JOB_TITLE_MARKERS):
-            continue
-        if len(text.split()) < 2:
-            continue
-        if text_lower not in seen_lower:
-            seen_lower.add(text_lower)
-            titles.append(text)
+        key = title.lower()
+        if key not in seen_lower:
+            seen_lower.add(key)
+            titles.append(title)
 
     return titles[:30]
 
@@ -347,13 +454,13 @@ def extract_from_html(html: str, url: str, page_category: str = "") -> Extractio
     }
     text_content = soup.get_text(separator=" ", strip=True)
     text_emails = extract_emails(text_content) | extract_emails(html)
-    emails = clean_email_set(mailto_emails | text_emails)
+    cf_emails = _extract_cloudflare_and_obfuscated_emails(soup, text_content)
+    emails = clean_email_set(mailto_emails | cf_emails | text_emails)
 
     phones = extract_phones(text_content)
 
-    lower_text = text_content.lower()
-    technologies = {t for t in TECH_KEYWORDS if t in lower_text}
-    internship_hits = {k for k in INTERNSHIP_KEYWORDS if k in lower_text}
+    technologies = {name for name, pat in _TECH_PATTERNS.items() if pat.search(text_content)}
+    internship_hits = {kw for kw, pat in _INTERNSHIP_PAGE_PATTERNS.items() if pat.search(text_content)}
 
     socials = _find_social_links(soup)
 
@@ -364,8 +471,9 @@ def extract_from_html(html: str, url: str, page_category: str = "") -> Extractio
     # confidence), then anchor-text-based titles, then - only on pages
     # already known to be careers-related - plain-text heading/list-item
     # titles that were never wrapped in a link at all.
+    is_careers_page = page_category in ("careers", "internship") or classify_link(url) in ("careers", "internship")
     jsonld_titles = _extract_jsonld_job_postings(soup)
-    link_titles = _extract_link_based_job_titles(soup)
+    link_titles = _extract_link_based_job_titles(soup, on_careers_page=is_careers_page)
     text_titles: List[str] = []
     if page_category in ("careers", "internship"):
         text_titles = _extract_text_based_job_titles(soup)
@@ -379,8 +487,7 @@ def extract_from_html(html: str, url: str, page_category: str = "") -> Extractio
             job_listings.append(title_text)
 
     internship_listings = [
-        t for t in job_listings
-        if any(kw in t.lower() for kw in INTERNSHIP_KEYWORDS)
+        t for t in job_listings if _INTERNSHIP_LISTING_RE.search(t)
     ]
 
     return ExtractionResult(

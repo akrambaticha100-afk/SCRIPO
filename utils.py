@@ -109,6 +109,13 @@ def extract_phones(text: str) -> Set[str]:
         raw = match.group(0)
         digits = re.sub(r"[^\d+]", "", raw)
         if 9 <= len(digits.lstrip("+")) <= 13:
+            # Canonical +212 form so "0522..." and "+212522..." dedupe.
+            if digits.startswith("00212"):
+                digits = "+" + digits[2:]
+            elif digits.startswith("212"):
+                digits = "+" + digits
+            elif digits.startswith("0") and len(digits) == 10:
+                digits = "+212" + digits[1:]
             found.add(digits)
     return found
 
